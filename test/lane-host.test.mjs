@@ -218,8 +218,9 @@ function enclosingYamlBlockKey(text, lineStart) {
   let minIndent = curLine.match(/^ */)[0].length;
   let key = null;
   let pos = lineStart - 1;
-  while (pos >= 0) {
-    const prevStart = text.lastIndexOf('\n', pos - 1) + 1;
+  while (pos > 0 && minIndent > 0) {
+    const prevNewline = text.lastIndexOf('\n', pos - 1);
+    const prevStart = prevNewline + 1;
     const prevLine = text.slice(prevStart, pos).replace(/\r$/, '');
     if (!/^\s*$/.test(prevLine)) {
       const indent = prevLine.match(/^ */)[0].length;
@@ -229,14 +230,14 @@ function enclosingYamlBlockKey(text, lineStart) {
         if (m) key = m[1];
       }
     }
-    pos = prevStart - 1;
+    pos = prevNewline;
   }
   return key;
 }
 
 function isExemptLineToken(text, matchStart, matchEnd, hasPort, context) {
   if (hasPort || (context !== 'workflow' && context !== 'check-script')) return false;
-  const lineStart = text.lastIndexOf('\n', matchStart - 1) + 1;
+  const lineStart = matchStart === 0 ? 0 : text.lastIndexOf('\n', matchStart - 1) + 1;
   const lineEndIdx = text.indexOf('\n', matchStart);
   const line = text.slice(lineStart, lineEndIdx === -1 ? text.length : lineEndIdx).replace(/\r$/, '');
   const pathStart = matchStart - '.github/'.length;
@@ -505,6 +506,76 @@ test('context guards admit exact workflow and check-script forms and reject look
   for (const [sample, expectedUrlHosts] of negUrls) {
     assert.deepEqual(collectUrlHosts(sample), expectedUrlHosts, `url: ${sample}`);
     assert.ok(collectBareHosts(sample, { context: 'workflow' }).length >= 1, `bare in url: ${sample}`);
+  }
+});
+
+test('boundary scanning terminates and handles leading LF, blank lines, CRLF, and run blocks', { timeout: 2000 }, () => {
+  const checkBase = 'agent-check' + '.sh';
+  const checkPath = '.github/' + checkBase;
+  const repoPriv = 'github.event.repository' + '.private';
+  const rolloutLf = [
+    'name: agent-check',
+    'on:',
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      check:',
+    `        description: Named check in ${checkPath}`,
+    'jobs:',
+    '  agent-check:',
+    '    if: >-',
+    "      github.repository == 'TogetherWeOwn/paperclip-plugin-model-capacity'",
+    `      && toJSON(${repoPriv}) == 'false'`,
+    '    steps:',
+    '      - name: Run check',
+    `        run: bash ${checkPath} "$CHECK"`,
+    '',
+  ].join('\n');
+
+  const noLf = `name: example\njobs:\n  example:\n    if: ${repoPriv} == false\n`;
+  const oneLf = `\n${noLf}`;
+  const indentedOneLf = `\n  if: ${repoPriv} == false\n`;
+  const indentedMultiLf = `\n\n\n  if: ${repoPriv} == false\n`;
+  const topBlockLf = `\nif: >-\n  && toJSON(${repoPriv}) == 'false'\n`;
+  const indentedBlockLf = `\n  if: >-\n    && toJSON(${repoPriv}) == 'false'\n`;
+
+  assert.equal(enclosingYamlBlockKey(repoPriv, 0), null);
+  assert.equal(enclosingYamlBlockKey(noLf, noLf.indexOf('    if:')), null);
+  assert.equal(enclosingYamlBlockKey(oneLf, oneLf.indexOf('    if:')), null);
+  assert.equal(enclosingYamlBlockKey(indentedOneLf, indentedOneLf.indexOf('  if:')), null);
+  assert.equal(enclosingYamlBlockKey(indentedMultiLf, indentedMultiLf.indexOf('  if:')), null);
+  assert.equal(enclosingYamlBlockKey(topBlockLf, topBlockLf.indexOf('  &&')), 'if');
+  assert.equal(enclosingYamlBlockKey(indentedBlockLf, indentedBlockLf.indexOf('    &&')), 'if');
+
+  for (const sample of [
+    noLf,
+    oneLf,
+    indentedOneLf,
+    indentedMultiLf,
+    topBlockLf,
+    indentedBlockLf,
+    `\n\nname: example\n\n\njobs:\n\n  example:\n\n    if: >-\n\n      && toJSON(${repoPriv}) == 'false'\n\n`,
+    `\r\nname: example\r\njobs:\r\n  example:\r\n    if: ${repoPriv} == false\r\n`,
+    `\r\n\r\n  if: ${repoPriv} == false\r\n`,
+    `\r\n\r\n  if: >-\r\n\r\n    && toJSON(${repoPriv}) == 'false'\r\n`,
+    rolloutLf,
+    `\n${rolloutLf}`,
+    `\r\n${rolloutLf.replaceAll('\n', '\r\n')}`,
+    `if: ${repoPriv} == false`,
+  ]) {
+    assert.deepEqual(collectBareHosts(sample, { context: 'workflow' }), [], sample);
+    assert.deepEqual(collectUrlHosts(sample), [], sample);
+  }
+
+  for (const [sample, expected] of [
+    [`\n  run: |\n\n    cat <<X\n    if: ${repoPriv} == false\n    X\n`, [repoPriv]],
+    [`\r\n  run: |\r\n\r\n    if: >-\r\n\r\n      ${repoPriv} == false\r\n`, [repoPriv]],
+    [`\n  run: |\n\n    description: Named check in ${checkPath}\n`, [checkBase]],
+    [`\n  run: |\n\n    run: bash ${checkPath} "$CHECK"\n`, [checkBase]],
+    [`\r\n  run: |\r\n    description: Named check in ${checkPath}\r\n`, [checkBase]],
+    [repoPriv, [repoPriv]],
+    [checkBase, [checkBase]],
+  ]) {
+    assert.deepEqual(collectBareHosts(sample, { context: 'workflow' }), expected, sample);
   }
 });
 
