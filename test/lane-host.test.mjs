@@ -174,13 +174,65 @@ function collectUrlHosts(text) {
   return hosts;
 }
 
-function collectBareHosts(text) {
+const CODE_CONTEXT_EXTENSIONS = new Set(['.sh', '.yml', '.yaml', '.js', '.mjs', '.cjs', '.ts']);
+const LOCAL_AGENT_CHECK_PATH = '.github/' + 'agent-check' + '.sh';
+const GH_REPO_PRIVATE_PROP = 'github.event.repository' + '.private';
+
+function isCodeContextFile(file) {
+  const lower = file.toLowerCase();
+  for (const ext of CODE_CONTEXT_EXTENSIONS) {
+    if (lower.endsWith(ext)) return true;
+  }
+  return false;
+}
+
+function isLocalAgentCheckPathToken(text, matchStart, matchEnd, hasPort) {
+  if (hasPort) return false;
+  const prefix = '.github/';
+  const pathStart = matchStart - prefix.length;
+  if (pathStart < 0 || text.slice(pathStart, matchEnd) !== LOCAL_AGENT_CHECK_PATH) return false;
+  const before = pathStart > 0 ? text[pathStart - 1] : '';
+  const after = matchEnd < text.length ? text[matchEnd] : '';
+  if (before && /[A-Za-z0-9_./:@-]/.test(before)) return false;
+  if (after && /[A-Za-z0-9_./:@-]/.test(after)) return false;
+  return true;
+}
+
+function isGitHubRepoPrivateExpr(text, matchStart, matchEnd, hasPort) {
+  if (hasPort) return false;
+  if (text.slice(matchStart, matchEnd) !== GH_REPO_PRIVATE_PROP) return false;
+  const before = matchStart > 0 ? text[matchStart - 1] : '';
+  const after = matchEnd < text.length ? text[matchEnd] : '';
+  if (before && /[A-Za-z0-9_./:@-]/.test(before)) return false;
+  if (after && /[A-Za-z0-9_./:@-]/.test(after)) return false;
+  const lineStart = text.lastIndexOf('\n', matchStart - 1) + 1;
+  const lineEndIdx = text.indexOf('\n', matchEnd);
+  const lineEnd = lineEndIdx === -1 ? text.length : lineEndIdx;
+  const beforeOnLine = text.slice(lineStart, matchStart);
+  const afterOnLine = text.slice(matchEnd, lineEnd);
+  // Expression/code contexts only: function call like toJSON(...), Actions ${{ ... }},
+  // unary negation, or comparison/boolean expression. Never parenthetical prose or host values.
+  if (after === ')' && /\b[A-Za-z_][A-Za-z0-9_]*\($/.test(beforeOnLine)) return true;
+  if (/\$\{\{\s*!?$/.test(beforeOnLine) && /^\s*(?:\}\}|==|!=|&&|\|\|)/.test(afterOnLine)) return true;
+  if (/(?:^|[\s(])!$/.test(beforeOnLine) && /^(?:\s*(?:&&|\|\||\}\}|\))|$)/.test(afterOnLine)) return true;
+  if (/^\s*(?:==|!=|&&|\|\|)/.test(afterOnLine) && /(?:^|[\s(&|]|if:\s*|:\s*>-?\s*)$/.test(beforeOnLine)) return true;
+  return false;
+}
+
+function collectBareHosts(text, { codeContext = false } = {}) {
   const hosts = [];
   for (const m of text.matchAll(/\b([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+)(:[0-9]{2,5})?\b/g)) {
     const dotted = m[1].toLowerCase();
     const tld = dotted.split('.').pop();
     if (!BARE_HOST_SUFFIX.has(tld)) continue;
     if (!/[a-z]/.test(tld)) continue; // skip version-like numeric tails
+    const hasPort = Boolean(m[5]);
+    const matchStart = m.index;
+    const matchEnd = m.index + m[1].length;
+    if (codeContext && (isLocalAgentCheckPathToken(text, matchStart, matchEnd, hasPort)
+      || isGitHubRepoPrivateExpr(text, matchStart, matchEnd, hasPort))) {
+      continue;
+    }
     hosts.push(dotted);
   }
   return hosts;
@@ -218,7 +270,7 @@ test('public files name only allowlisted hosts (no internal host in the tree)', 
     } catch {
       continue;
     }
-    for (const host of [...collectUrlHosts(text), ...collectBareHosts(text)]) {
+    for (const host of [...collectUrlHosts(text), ...collectBareHosts(text, { codeContext: isCodeContextFile(file) })]) {
       if (isAllowlistedHost(host)) continue;
       const key = `${file.slice(ROOT.length)}: ${host}`;
       if (seen.has(key)) continue;
@@ -260,6 +312,83 @@ test('the public census hostname exception is exact and does not alter the lane 
   }
   for (const baseUrl of LANE_BASE_URL_ALLOWLIST) {
     assert.notEqual(new URL(baseUrl).hostname, 'api.github.com');
+  }
+});
+
+test('code-context guards accept exact agent-check path and workflow property and reject lookalikes', () => {
+  const checkBase = 'agent-check' + '.sh';
+  const checkPath = '.github/' + checkBase;
+  const repoPriv = 'github.event.repository' + '.private';
+
+  // Exact non-host allowlist proof: neither token is allowlisted as a host.
+  assert.equal(isAllowlistedHost(checkBase), false);
+  assert.equal(isAllowlistedHost(repoPriv), false);
+
+  // Code-context file classification.
+  for (const f of ['.github/workflows/agent-check.yml', checkPath, 'test/lane-host.test.mjs']) {
+    assert.equal(isCodeContextFile(f), true, f);
+  }
+  for (const f of ['README.md', 'docs/notes.md', 'CHANGELOG.md']) {
+    assert.equal(isCodeContextFile(f), false, f);
+  }
+
+  // Positive code contexts.
+  for (const sample of [
+    `run: bash ${checkPath} "$CHECK"`,
+    `description: Named check in ${checkPath}`,
+    `echo "usage: ${checkPath} test" >&2`,
+    `&& toJSON(${repoPriv}) == 'false'`,
+    `\${{ ${repoPriv} }}`,
+    `if: ${repoPriv} == false`,
+    `if: !${repoPriv}`,
+  ]) {
+    assert.deepEqual(collectBareHosts(sample, { codeContext: true }), [], sample);
+    assert.deepEqual(collectUrlHosts(sample), [], sample);
+  }
+
+  // Prose context (default codeContext: false) still catches both forms.
+  assert.deepEqual(collectBareHosts(`bash ${checkPath}`), [checkBase]);
+  assert.deepEqual(collectBareHosts(`toJSON(${repoPriv}) == 'false'`), [repoPriv]);
+
+  // Negative bare-host, port, prefix, suffix, case, and non-expression lookalikes.
+  const negBare = [
+    [checkBase, [checkBase]],
+    ['sub.' + checkBase, ['sub.' + checkBase]],
+    [checkBase + ':8443', [checkBase]],
+    [checkPath + ':8443', [checkBase]],
+    [checkPath + '/api', [checkBase]],
+    ['evil' + checkPath, [checkBase]],
+    ['/' + checkPath, [checkBase]],
+    ['user@' + checkPath, [checkBase]],
+    ['.github/' + 'other' + '.sh', ['other' + '.sh']],
+    ['.github/' + 'AGENT-CHECK' + '.SH', [checkBase]],
+    ['lane at ' + repoPriv, [repoPriv]],
+    ['host: ' + repoPriv, [repoPriv]],
+    ['# note (' + repoPriv + ')', [repoPriv]],
+    [repoPriv + ':8443', [repoPriv]],
+    [`toJSON(${repoPriv}:8443)`, [repoPriv]],
+    [`toJSON(${repoPriv}/x)`, [repoPriv]],
+    [`toJSON(sub.${repoPriv})`, ['sub.' + repoPriv]],
+    [`toJSON(${repoPriv}.corp)`, [repoPriv + '.corp']],
+    ['toJSON(' + 'github.event.repository' + '.internal)', ['github.event.repository' + '.internal']],
+    ['toJSON(' + 'github.event.repository' + '.PRIVATE)', [repoPriv]],
+    ['user@' + repoPriv, [repoPriv]],
+  ];
+  for (const [sample, expected] of negBare) {
+    assert.deepEqual(collectBareHosts(sample, { codeContext: true }), expected, `codeContext=true: ${sample}`);
+    assert.deepEqual(collectBareHosts(sample, { codeContext: false }), expected, `codeContext=false: ${sample}`);
+  }
+
+  // Negative URL forms must always be caught by collectUrlHosts (and collectBareHosts).
+  const negUrls = [
+    ['https://' + checkBase, [checkBase]],
+    ['https://' + repoPriv, [repoPriv]],
+    ['http://' + repoPriv + ':8443/x', [repoPriv]],
+    ['https://' + 'evil' + '.internal/' + checkPath, ['evil' + '.internal']],
+  ];
+  for (const [sample, expectedUrlHosts] of negUrls) {
+    assert.deepEqual(collectUrlHosts(sample), expectedUrlHosts, `url: ${sample}`);
+    assert.ok(collectBareHosts(sample, { codeContext: true }).length >= 1, `bare in url: ${sample}`);
   }
 });
 
