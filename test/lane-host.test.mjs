@@ -174,101 +174,86 @@ function collectUrlHosts(text) {
   return hosts;
 }
 
+const AGENT_CHECK_WORKFLOW_PATH = '.github/workflows/agent-check.yml';
 const LOCAL_AGENT_CHECK_PATH = '.github/' + 'agent-check' + '.sh';
 const GH_REPO_PRIVATE_PROP = 'github.event.repository' + '.private';
-const WORKFLOW_FILE_RE = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
-const ADJACENT_TOKEN_RE = /[A-Za-z0-9_./:@-]/;
-const YAML_RUN_BLOCK_RE = /^\s*run:\s*[>|][+-]?\s*(?:#.*)?$/;
-const YAML_IF_BLOCK_RE = /^\s*if:\s*[>|][+-]?\s*(?:#.*)?$/;
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const LOCAL_AGENT_CHECK_PATH_SRC = escapeRegExp(LOCAL_AGENT_CHECK_PATH);
+const GH_REPO_PRIVATE_PROP_SRC = escapeRegExp(GH_REPO_PRIVATE_PROP);
+const CHECK_PATH_ARG_SRC = `(?:"${LOCAL_AGENT_CHECK_PATH_SRC}"|'${LOCAL_AGENT_CHECK_PATH_SRC}'|${LOCAL_AGENT_CHECK_PATH_SRC})`;
+const CHECK_ARG_SRC = '(?:"\\$[A-Za-z_][A-Za-z0-9_]*"|\'\\$[A-Za-z_][A-Za-z0-9_]*\'|\\$[A-Za-z_][A-Za-z0-9_]*|[A-Za-z0-9_-]+)';
+const YAML_BLOCK_HEADER_RE = /^\s*(?:-\s+)?([A-Za-z_][A-Za-z0-9_-]*):\s*[>|](?:[+-][1-9]?|[1-9][+-]?)?\s*(?:#.*)?$/;
+const WF_DESC_CHECK_RE = new RegExp(
+  `^\\s*description:\\s+(?:[^#]*\\s)?${LOCAL_AGENT_CHECK_PATH_SRC}(?:\\s[^#]*)?$`,
+);
+const WF_INLINE_RUN_CHECK_RE = new RegExp(
+  `^\\s*(?:-\\s+)?run:\\s+(?:bash|sh)\\s+${CHECK_PATH_ARG_SRC}(?:\\s+${CHECK_ARG_SRC})*\\s*$`,
+);
+const SH_EXEC_CHECK_RE = new RegExp(
+  `^\\s*(?:bash|sh)\\s+${CHECK_PATH_ARG_SRC}(?:\\s+${CHECK_ARG_SRC})*\\s*$`,
+);
+const SH_USAGE_CHECK_RE = new RegExp(
+  `^\\s*echo\\s+(["'])usage:\\s+${LOCAL_AGENT_CHECK_PATH_SRC}(?:\\s+[A-Za-z0-9|_-]+)?\\1\\s*(?:>&2)?\\s*$`,
+);
+const WF_PRIVATE_ATOM_SRC = `(?:toJSON\\(\\s*${GH_REPO_PRIVATE_PROP_SRC}\\s*\\)\\s*(?:==|!=)\\s*'(?:true|false)'|!\\s*${GH_REPO_PRIVATE_PROP_SRC}|${GH_REPO_PRIVATE_PROP_SRC}(?:\\s*(?:==|!=)\\s*(?:true|false))?)`;
+const WF_IF_BLOCK_LINE_RE = new RegExp(
+  `^\\s*(?:(?:&&|\\|\\|)\\s+)?${WF_PRIVATE_ATOM_SRC}(?:\\s*(?:&&|\\|\\|))?\\s*$`,
+);
+const WF_INLINE_IF_LINE_RE = new RegExp(
+  `^\\s*(?:-\\s+)?if:\\s*(?:\\$\\{\\{\\s*${WF_PRIVATE_ATOM_SRC}\\s*\\}\\}|${WF_PRIVATE_ATOM_SRC})\\s*$`,
+);
 
 function hostScanContext(file) {
   const rel = (file.startsWith(ROOT) ? file.slice(ROOT.length) : file)
     .replaceAll('\\', '/')
     .replace(/^\/+/, '');
-  if (WORKFLOW_FILE_RE.test(rel)) return 'workflow';
+  if (rel === AGENT_CHECK_WORKFLOW_PATH) return 'workflow';
   if (rel === LOCAL_AGENT_CHECK_PATH) return 'check-script';
   return 'none';
 }
 
-function hasUnquotedHash(prefix) {
-  let quote = null;
-  for (let i = 0; i < prefix.length; i += 1) {
-    const ch = prefix[i];
-    if (quote === '"') {
-      if (ch === '\\') i += 1;
-      else if (ch === '"') quote = null;
-    } else if (quote === "'") {
-      if (ch === "'") quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '#') {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isInYamlBlock(text, lineStart, headerRe) {
-  const curLine = text.slice(lineStart, text.indexOf('\n', lineStart) === -1 ? text.length : text.indexOf('\n', lineStart));
-  const curIndent = curLine.match(/^ */)[0].length;
+function enclosingYamlBlockKey(text, lineStart) {
+  const lineEnd = text.indexOf('\n', lineStart);
+  const curLine = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd).replace(/\r$/, '');
+  let minIndent = curLine.match(/^ */)[0].length;
+  let key = null;
   let pos = lineStart - 1;
   while (pos >= 0) {
     const prevStart = text.lastIndexOf('\n', pos - 1) + 1;
-    const prevLine = text.slice(prevStart, pos);
+    const prevLine = text.slice(prevStart, pos).replace(/\r$/, '');
     if (!/^\s*$/.test(prevLine)) {
       const indent = prevLine.match(/^ */)[0].length;
-      if (indent < curIndent) return headerRe.test(prevLine);
+      if (indent < minIndent) {
+        minIndent = indent;
+        const m = prevLine.match(YAML_BLOCK_HEADER_RE);
+        if (m) key = m[1];
+      }
     }
     pos = prevStart - 1;
   }
-  return false;
+  return key;
 }
 
-function hasCleanTokenBounds(text, start, end) {
-  const before = start > 0 ? text[start - 1] : '';
-  const after = end < text.length ? text[end] : '';
-  return !(before && ADJACENT_TOKEN_RE.test(before)) && !(after && ADJACENT_TOKEN_RE.test(after));
-}
-
-function isLocalAgentCheckPathToken(text, matchStart, matchEnd, hasPort, context) {
+function isExemptLineToken(text, matchStart, matchEnd, hasPort, context) {
   if (hasPort || (context !== 'workflow' && context !== 'check-script')) return false;
-  const pathStart = matchStart - '.github/'.length;
-  if (pathStart < 0 || text.slice(pathStart, matchEnd) !== LOCAL_AGENT_CHECK_PATH) return false;
-  if (!hasCleanTokenBounds(text, pathStart, matchEnd)) return false;
-  const lineStart = text.lastIndexOf('\n', pathStart - 1) + 1;
-  const beforePathOnLine = text.slice(lineStart, pathStart);
-  if (hasUnquotedHash(beforePathOnLine)) return false;
-  if (context === 'workflow') {
-    if (/^\s*description:\s+/.test(beforePathOnLine)) return true;
-    const inRun = /^\s*run:\s+/.test(beforePathOnLine) || isInYamlBlock(text, lineStart, YAML_RUN_BLOCK_RE);
-    return inRun && /(?:^|[\s;&|]|run:\s+)(?:bash|sh)\s+["']?$/.test(beforePathOnLine);
-  }
-  return /(?:^|[\s"'])usage:\s+$/.test(beforePathOnLine)
-    || /(?:^|[\s;&|])(?:bash|sh)\s+["']?$/.test(beforePathOnLine);
-}
-
-function isWorkflowPrivatePropertyExpr(text, matchStart, matchEnd, hasPort, context) {
-  if (hasPort || context !== 'workflow') return false;
-  if (text.slice(matchStart, matchEnd) !== GH_REPO_PRIVATE_PROP) return false;
-  if (!hasCleanTokenBounds(text, matchStart, matchEnd)) return false;
   const lineStart = text.lastIndexOf('\n', matchStart - 1) + 1;
-  const lineEndIdx = text.indexOf('\n', matchEnd);
-  const beforeOnLine = text.slice(lineStart, matchStart);
-  const afterOnLine = text.slice(matchEnd, lineEndIdx === -1 ? text.length : lineEndIdx);
-  if (hasUnquotedHash(beforeOnLine)) return false;
-  const lastOpen = beforeOnLine.lastIndexOf('${{');
-  const lastClose = beforeOnLine.lastIndexOf('}}');
-  const nextClose = afterOnLine.indexOf('}}');
-  const nextOpen = afterOnLine.indexOf('${{');
-  const inMustache = lastOpen !== -1 && lastOpen > lastClose
-    && nextClose !== -1 && (nextOpen === -1 || nextClose < nextOpen);
-  const inIf = /^\s*if:\s/.test(beforeOnLine) || isInYamlBlock(text, lineStart, YAML_IF_BLOCK_RE);
-  if (!inMustache && !inIf) return false;
-  if (/\btoJSON\(\s*$/.test(beforeOnLine) && /^\s*\)/.test(afterOnLine)) return true;
-  if (/(?:^|[\s(&|]|\$\{\{\s*|if:\s*)!\s*$/.test(beforeOnLine)
-    && /^\s*(?:&&|\|\||==|!=|\}\}|\)|$)/.test(afterOnLine)) return true;
-  return /(?:^|[\s(&|]|\$\{\{\s*|if:\s*)$/.test(beforeOnLine)
-    && /^\s*(?:==|!=|&&|\|\||\}\})/.test(afterOnLine);
+  const lineEndIdx = text.indexOf('\n', matchStart);
+  const line = text.slice(lineStart, lineEndIdx === -1 ? text.length : lineEndIdx).replace(/\r$/, '');
+  const pathStart = matchStart - '.github/'.length;
+  if (pathStart >= 0 && text.slice(pathStart, matchEnd) === LOCAL_AGENT_CHECK_PATH) {
+    if (context === 'check-script') {
+      return SH_EXEC_CHECK_RE.test(line) || SH_USAGE_CHECK_RE.test(line);
+    }
+    const blockKey = enclosingYamlBlockKey(text, lineStart);
+    if (blockKey === null) return WF_DESC_CHECK_RE.test(line) || WF_INLINE_RUN_CHECK_RE.test(line);
+    return blockKey === 'run' && SH_EXEC_CHECK_RE.test(line);
+  }
+  if (context === 'workflow' && text.slice(matchStart, matchEnd) === GH_REPO_PRIVATE_PROP) {
+    const blockKey = enclosingYamlBlockKey(text, lineStart);
+    if (blockKey === null) return WF_INLINE_IF_LINE_RE.test(line);
+    return blockKey === 'if' && WF_IF_BLOCK_LINE_RE.test(line);
+  }
+  return false;
 }
 
 function collectBareHosts(text, { context = 'none' } = {}) {
@@ -281,10 +266,7 @@ function collectBareHosts(text, { context = 'none' } = {}) {
     const hasPort = Boolean(m[5]);
     const matchStart = m.index;
     const matchEnd = m.index + m[1].length;
-    if (isLocalAgentCheckPathToken(text, matchStart, matchEnd, hasPort, context)
-      || isWorkflowPrivatePropertyExpr(text, matchStart, matchEnd, hasPort, context)) {
-      continue;
-    }
+    if (isExemptLineToken(text, matchStart, matchEnd, hasPort, context)) continue;
     hosts.push(dotted);
   }
   return hosts;
@@ -371,27 +353,43 @@ test('context guards admit exact workflow and check-script forms and reject look
   const checkBase = 'agent-check' + '.sh';
   const checkPath = '.github/' + checkBase;
   const repoPriv = 'github.event.repository' + '.private';
+  const evilNet = 'evil' + '.net';
 
   assert.equal(isAllowlistedHost(checkBase), false);
   assert.equal(isAllowlistedHost(repoPriv), false);
 
   assert.equal(hostScanContext(join(ROOT, '.github', 'workflows', 'agent-check.yml')), 'workflow');
-  assert.equal(hostScanContext('.github/workflows/ci.yaml'), 'workflow');
   assert.equal(hostScanContext(join(ROOT, '.github', checkBase)), 'check-script');
-  for (const f of ['scripts/foo' + '.sh', 'test/lane-host.test.mjs', 'src/plugin.mjs', 'README.md', 'docs/notes.md', 'CHANGELOG.md']) {
+  for (const f of [
+    '.github/workflows/ci.yml',
+    '.github/workflows/other.yaml',
+    '.github/workflows/agent-check.yaml',
+    'scripts/foo' + '.sh',
+    'test/lane-host.test.mjs',
+    'src/plugin.mjs',
+    'README.md',
+    'docs/notes.md',
+    'CHANGELOG.md',
+  ]) {
     assert.equal(hostScanContext(f), 'none', f);
   }
 
   for (const sample of [
     `run: bash ${checkPath} "$CHECK"`,
+    `- run: bash ${checkPath} "$CHECK"`,
     `run: |\n  bash ${checkPath} "$CHECK"`,
     `description: Named check in ${checkPath}`,
     `    if: >-\n      github.repository == 'TogetherWeOwn/paperclip-plugin-model-capacity'\n      && toJSON(${repoPriv}) == 'false'`,
+    `    if: >\n      && toJSON( ${repoPriv} ) == 'false'`,
+    `    if: |\n      toJSON( ${repoPriv} ) != 'true'`,
+    `    if: >+\n      !${repoPriv} &&`,
+    `    if: |-\n      ${repoPriv} == false`,
     `if: toJSON( ${repoPriv} ) == 'false'`,
     `if: \${{ toJSON( ${repoPriv} ) == 'false' }}`,
     `if: \${{ ${repoPriv} }}`,
     `if: ${repoPriv} == false`,
     `if: !${repoPriv}`,
+    `if: \${{ !${repoPriv} }}`,
   ]) {
     assert.deepEqual(collectBareHosts(sample, { context: 'workflow' }), [], sample);
     assert.deepEqual(collectUrlHosts(sample), [], sample);
@@ -405,7 +403,7 @@ test('context guards admit exact workflow and check-script forms and reject look
     assert.deepEqual(collectUrlHosts(sample), [], sample);
   }
 
-  // Comment, prose, wrong-field, and non-expression lookalikes must remain caught.
+  // Comment, prose, wrong-field, quoted-expression, and nested-block lookalikes must remain caught.
   const negWorkflow = [
     [`# primary(${repoPriv})`, [repoPriv]],
     [`# toJSON(${repoPriv}) == 'false'`, [repoPriv]],
@@ -424,6 +422,27 @@ test('context guards admit exact workflow and check-script forms and reject look
     [`\${{ primary(${repoPriv}) }}`, [repoPriv]],
     [`host: ${checkPath}`, [checkBase]],
     [`run: curl ${checkPath}`, [checkBase]],
+    [`run: echo don\\'t # bash ${checkPath}`, [checkBase]],
+    [`description: Don't rename # host ${checkPath}`, [checkBase]],
+    [`    if: >-\n      true\n      && github.actor != 'connect to ${repoPriv} == now'`, [repoPriv]],
+    [`    if: >-\n      true\n      && github.actor != 'lane ${repoPriv} && now'`, [repoPriv]],
+    [`    if: >-\n      true\n      && github.actor != 'toJSON(${repoPriv})'`, [repoPriv]],
+    [`    if: >-\n      true\n      && github.actor != 'x !${repoPriv} && y'`, [repoPriv]],
+    [`    if: >-\n      true\n      && github.actor != '(${repoPriv} == x)'`, [repoPriv]],
+    [`run: echo "\${{ format('host ${repoPriv} == {0}', github.actor) }}"`, [repoPriv]],
+    [`run: echo "\${{ format('toJSON(${repoPriv}) {0}', github.actor) }}"`, [repoPriv]],
+    [`if: github.actor != 'toJSON(${repoPriv})'`, [repoPriv]],
+    [`    run: |\n      cat <<X\n      if: ${repoPriv} == false\n      X`, [repoPriv]],
+    [`    run: |\n      cat <<X\n      if: >-\n        ${repoPriv} == false\n      X`, [repoPriv]],
+    [`    run: |\n      cat <<X\n      foo: bar\n        if: >-\n          ${repoPriv} == false\n      X`, [repoPriv]],
+    [`    run: |\n      description: Named check in ${checkPath}`, [checkBase]],
+    [`    description: |\n      if: >-\n        ${repoPriv} == false`, [repoPriv]],
+    [`if: toJSON(${repoPriv}) == 'false' # ${evilNet}`, [repoPriv, evilNet]],
+    [`run: bash ${checkPath}; curl ${evilNet}`, [checkBase, evilNet]],
+    [`description: Named check in ${checkPath} # ${evilNet}`, [checkBase, evilNet]],
+    [`description: evil${checkPath}`, [checkBase]],
+    [`description: ${checkPath}/api`, [checkBase]],
+    [`description: ${checkPath}:8443`, [checkBase]],
   ];
   for (const [sample, expected] of negWorkflow) {
     assert.deepEqual(collectBareHosts(sample, { context: 'workflow' }), expected, `workflow: ${sample}`);
@@ -435,7 +454,9 @@ test('context guards admit exact workflow and check-script forms and reject look
     [`\${{ ${repoPriv} }}`, [repoPriv]],
     [`# connect ${checkPath}`, [checkBase]],
     [`# bash ${checkPath}`, [checkBase]],
+    [`echo don\\'t # bash ${checkPath}`, [checkBase]],
     [`curl ${checkPath}`, [checkBase]],
+    [`bash ${checkPath}; curl ${evilNet}`, [checkBase, evilNet]],
   ];
   for (const [sample, expected] of negCheckScript) {
     assert.deepEqual(collectBareHosts(sample, { context: 'check-script' }), expected, `check-script: ${sample}`);
