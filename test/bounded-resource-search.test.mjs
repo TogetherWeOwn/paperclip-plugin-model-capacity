@@ -229,6 +229,24 @@ test('multi-pool chain reallocates around flexible admissions', () => {
   }
 });
 
+test('equal priorities award the only slot to the lowest agent ID in either row order', () => {
+  const extrasFor = ids => allocatePriorityResourceSlots({
+    rows: ids.map(id => agent(id)),
+    available: 1,
+    noHeadroomIds: new Set(ids),
+    admissions: new Map(ids.map(id => [id, ['acct:shared']])),
+    accountPool: new Map([['acct:shared', 'shared']]),
+    accountLeft: new Map([['acct:shared', 1]]),
+    poolLeft: new Map([['shared', 1]]),
+    pacedLeft: new Map([['shared', 1]]),
+    burn: new Set(),
+  }).extras;
+
+  assert.deepEqual(extrasFor(['alpha', 'beta']), [1, 0]);
+  assert.deepEqual(extrasFor(['beta', 'alpha']), [0, 1]);
+  assert.deepEqual(extrasFor(['beta']), [1]);
+});
+
 test('bounded search returns a feasible prefix with search-limited status', () => {
   // Deterministic exhaustion: two agents with large useful demand against one
   // ample account. The fixed work bound must stop the discrete search with a
