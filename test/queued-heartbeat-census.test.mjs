@@ -12,12 +12,12 @@ const CAPACITY_KEY = {
   scopeKind: 'company', scopeId: COMPANY, namespace: 'model-capacity', stateKey: 'capacity-v1',
 };
 
-function capacity() {
+function capacity(keepAgentIds) {
   return {
     atMs: NOW, target: 53, maxTotal: 75, calibration: 'measured', demandFactor: 1,
     agentRunning: { [REVIEWER]: { running: 1, overPace: false } },
-    keepAgentIds: [REVIEWER],
-    keptByAgent: { [REVIEWER]: { accountId: 'meta:1' } },
+    keepAgentIds,
+    keptByAgent: Object.fromEntries(keepAgentIds.map(id => [id, { accountId: 'meta:1' }])),
     accounts: [{ accountId: 'meta:1', pool: 'meta' }],
     perAccount: [{ accountId: 'meta:1', slots: 75 }],
     paceGuard: { pools: [{ pool: 'meta', cap: 75 }] },
@@ -29,9 +29,9 @@ function capacity() {
 // [{ agentId, queued }]), but with a mutable clock and mutable host rows so
 // the census memo's TTL boundary and malformed-response handling can be
 // pinned. Each drive owns a fresh plugin, hence a fresh memo.
-async function drive({ rows = [], now = NOW } = {}) {
+async function drive({ rows = [], now = NOW, keepAgentIds = [REVIEWER] } = {}) {
   const box = { rows, now };
-  const store = new Map([[JSON.stringify(CAPACITY_KEY), capacity()]]);
+  const store = new Map([[JSON.stringify(CAPACITY_KEY), capacity(keepAgentIds)]]);
   const queuedCalls = [];
   const errors = [];
   const io = {
@@ -49,7 +49,7 @@ async function drive({ rows = [], now = NOW } = {}) {
   };
   const plugin = createModelCapacityPlugin({ clock: () => box.now, requirePinnedLaneHost: false });
   await plugin.setup(io);
-  await plugin.onConfigChanged({ roles: { keepAgentIds: [REVIEWER] } }, { companyId: COMPANY });
+  await plugin.onConfigChanged({ roles: { keepAgentIds } }, { companyId: COMPANY });
   return {
     box, queuedCalls, errors,
     caps: async () => {
@@ -77,6 +77,30 @@ test('census memo serves stale inside 20s and refetches at the boundary', async 
   assert.equal(fresh.get(REVIEWER).queued, 5, 'census refetches once the TTL elapses');
   assert.equal(fresh.get(REVIEWER).demandSource, 'heartbeat-runs');
   assert.equal(d.queuedCalls.length, 2, 'exactly one refetch at the boundary');
+});
+
+test('census refresh matches kept agents by ID after reordering and clears omitted counts', async () => {
+  const keepAgentIds = [REVIEWER, 'second'];
+  const d = await drive({
+    keepAgentIds,
+    rows: [{ agentId: REVIEWER, queued: 1 }, { agentId: 'second', queued: 7 }],
+  });
+  async function queued() {
+    const agents = await d.caps();
+    return keepAgentIds.map(id => agents.get(id).queued);
+  }
+  assert.deepEqual(await queued(), [1, 7]);
+
+  d.box.rows = [{ agentId: 'second', queued: 2 }, { agentId: REVIEWER, queued: 9 }];
+  d.box.now = NOW + TTL_MS - 1;
+  assert.deepEqual(await queued(), [1, 7]);
+
+  d.box.now = NOW + TTL_MS;
+  assert.deepEqual(await queued(), [9, 2]);
+
+  d.box.rows = [{ agentId: 'second', queued: 4 }];
+  d.box.now = NOW + 2 * TTL_MS;
+  assert.deepEqual(await queued(), [0, 4]);
 });
 
 test('malformed census is unavailable and never cached; empty array is a healthy zero', async () => {
