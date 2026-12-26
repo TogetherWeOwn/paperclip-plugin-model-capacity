@@ -488,4 +488,5 @@ test('API failure stores full raw leaderboard for a subsequent leaderboard failu
   setSources({apiStatus:200, boardHtml:'invalid'});
   await jobs.get('aa-refresh')({});
   assert.equal(store.get(key).rows.find(r=>r.slug===GOOD_SLUGS[0]).contextWindowTokens,128000);
+  assert.equal(store.get(key).rows.find(r=>r.slug===GOOD_SLUGS[0]).medianOutputTokensPerSecond,45);
 });
