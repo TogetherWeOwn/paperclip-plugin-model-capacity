@@ -74,6 +74,14 @@ test('reactive accounts qualify without headroom; metered unknowns do not', () =
   assert.deepEqual(order, ['reactive']);
 });
 
+test('exhausted reactive accounts never qualify without headroom; healthy ones do', () => {
+  const order = orderAccountsForRun([
+    view('exhausted-reactive', { health: 'exhausted', headroomPct: null, meter: 'reactive' }),
+    view('healthy-reactive', { health: 'healthy', headroomPct: null, meter: 'reactive' }),
+  ]).map(v => v.accountId);
+  assert.deepEqual(order, ['healthy-reactive']);
+});
+
 test('reactive ranks after metered-behind, before metered-ahead and over-burning', () => {
   const order = orderAccountsForRun([
     view('ahead', { headroomPct: 0.9, measuredRatePerHour: 0.011, requiredRatePerHour: 0.01 }),
