@@ -166,6 +166,34 @@ test('breaker-exhausted kept account does not contribute pool capacity', () => {
   assert.equal(out.kept[0].maxConcurrentRuns, 0);
 });
 
+test('a completed kept run frees its slot for routed work while the account is unavailable', () => {
+  const keeper = { agentId: 'keeper', running: 2, queued: 8 };
+  const worker = { agentId: 'worker', running: 1, queued: 20 };
+  const input = {
+    target: 5,
+    maxTotal: 5,
+    agents: [keeper, worker],
+    keepAgentIds: ['keeper'],
+    keptByAgent: { keeper: { accountId: 'meta:fixture' } },
+    accounts: [{ accountId: 'meta:fixture', pool: 'meta' }],
+    perAccount: [{ accountId: 'meta:fixture', slots: 12 }],
+    unavailableAccountIds: ['meta:fixture'],
+  };
+
+  const check = (expected) => {
+    const snapshot = structuredClone(input);
+    const out = allocateKeptAndRoutedCaps(input);
+    assert.deepEqual(input, snapshot);
+    assert.deepEqual([out.kept[0].allocated, out.routed[0].allocated], expected);
+    assert.deepEqual(allocateKeptAndRoutedCaps(input), out);
+    assert.deepEqual(input, snapshot);
+  };
+
+  check([2, 3]);
+  keeper.running -= 1;
+  check([1, 4]);
+});
+
 test('unresolved kept pool demand remains visible as zero capacity', () => {
   const out = allocateKeptAndRoutedCaps({
     target: 20,
